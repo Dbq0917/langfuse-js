@@ -353,63 +353,25 @@ export class PromptManager {
       version: options?.version,
     });
     const cachedPrompt = this.cache.getIncludingExpired(cacheKey);
-    if (!cachedPrompt || options?.cacheTtlSeconds === 0) {
-      try {
-        return await this.fetchPromptAndUpdateCache({
-          name,
-          version: options?.version,
-          label: options?.label,
-          cacheTtlSeconds: options?.cacheTtlSeconds,
-          maxRetries: options?.maxRetries,
-          fetchTimeoutMs: options?.fetchTimeoutMs,
-        });
-      } catch (err) {
-        if (options?.fallback) {
-          const sharedFallbackParams = {
-            name,
-            version: options?.version ?? 0,
-            labels: options.label ? [options.label] : [],
-            cacheTtlSeconds: options?.cacheTtlSeconds,
-            config: {},
-            tags: [],
-          };
+    const cacheTtlSeconds = options?.cacheTtlSeconds;
 
-          if (options.type === "chat") {
-            return new ChatPromptClient(
-              {
-                ...sharedFallbackParams,
-                type: "chat",
-                prompt: (options.fallback as ChatMessage[]).map((msg) => ({
-                  ...msg,
-                  type: ChatMessageType.ChatMessage,
-                })),
-              },
-              true,
-            );
-          } else {
-            return new TextPromptClient(
-              {
-                ...sharedFallbackParams,
-                type: "text",
-                prompt: options.fallback as string,
-              },
-              true,
-            );
-          }
-        }
-
-        throw err;
-      }
+    // A fresh entry is served straight from the local/shared index.
+    // `cacheTtlSeconds: 0` disables reading the replica, but the fetch
+    // scheduler still coalesces concurrent same-key callers.
+    if (cachedPrompt && cacheTtlSeconds !== 0 && !cachedPrompt.isExpired) {
+      return cachedPrompt.value;
     }
 
-    if (cachedPrompt.isExpired) {
-      // If the cache is not currently being refreshed, start refreshing it and register the promise in the cache
+    // Expired entry with caching enabled: serve the stale value immediately
+    // and revalidate in the background. The shared scheduler deduplicates
+    // concurrent refreshes and foreground fetches for the same key.
+    if (cachedPrompt && cacheTtlSeconds !== 0 && cachedPrompt.isExpired) {
       if (!this.cache.isRefreshing(cacheKey)) {
         const refreshPromptPromise = this.fetchPromptAndUpdateCache({
           name,
           version: options?.version,
           label: options?.label,
-          cacheTtlSeconds: options?.cacheTtlSeconds,
+          cacheTtlSeconds,
           maxRetries: options?.maxRetries,
           fetchTimeoutMs: options?.fetchTimeoutMs,
         }).catch(() => {
@@ -423,7 +385,54 @@ export class PromptManager {
       return cachedPrompt.value;
     }
 
-    return cachedPrompt.value;
+    // Cache miss or caching disabled: foreground fetch. Same-key concurrent
+    // calls, including calls from other managers/pages, share one request.
+    try {
+      return await this.fetchPromptAndUpdateCache({
+        name,
+        version: options?.version,
+        label: options?.label,
+        cacheTtlSeconds,
+        maxRetries: options?.maxRetries,
+        fetchTimeoutMs: options?.fetchTimeoutMs,
+      });
+    } catch (err) {
+      if (options?.fallback) {
+        const sharedFallbackParams = {
+          name,
+          version: options?.version ?? 0,
+          labels: options.label ? [options.label] : [],
+          cacheTtlSeconds: options?.cacheTtlSeconds,
+          config: {},
+          tags: [],
+        };
+
+        if (options.type === "chat") {
+          return new ChatPromptClient(
+            {
+              ...sharedFallbackParams,
+              type: "chat",
+              prompt: (options.fallback as ChatMessage[]).map((msg) => ({
+                ...msg,
+                type: ChatMessageType.ChatMessage,
+              })),
+            },
+            true,
+          );
+        } else {
+          return new TextPromptClient(
+            {
+              ...sharedFallbackParams,
+              type: "text",
+              prompt: options.fallback as string,
+            },
+            true,
+          );
+        }
+      }
+
+      throw err;
+    }
   }
 
   private async fetchPromptAndUpdateCache(params: {
@@ -434,8 +443,6 @@ export class PromptManager {
     maxRetries?: number;
     fetchTimeoutMs?: number;
   }): Promise<LangfusePromptClient> {
-    const cacheKey = this.cache.createKey(params);
-
     try {
       const {
         name,
@@ -445,32 +452,38 @@ export class PromptManager {
         maxRetries,
         fetchTimeoutMs,
       } = params;
+      const cacheKey = this.cache.createKey(params);
 
-      const data = await this.apiClient.prompts.get(
-        name,
-        {
-          version,
-          label,
-        },
-        {
-          maxRetries,
-          timeoutInSeconds: fetchTimeoutMs
-            ? fetchTimeoutMs / 1_000
-            : this.timeoutSeconds,
+      // The cache layer coalesces same-key requests across managers and
+      // only commits the result when its generation is still current.
+      return await this.cache.fetchAndStore(
+        cacheKey,
+        { name, version, label },
+        cacheTtlSeconds,
+        async () => {
+          const data = await this.apiClient.prompts.get(
+            name,
+            {
+              version,
+              label,
+            },
+            {
+              maxRetries,
+              timeoutInSeconds: fetchTimeoutMs
+                ? fetchTimeoutMs / 1_000
+                : this.timeoutSeconds,
+            },
+          );
+
+          if (data.type === "chat") {
+            return new ChatPromptClient(data);
+          }
+
+          return new TextPromptClient(data);
         },
       );
-
-      let prompt: LangfusePromptClient;
-      if (data.type === "chat") {
-        prompt = new ChatPromptClient(data);
-      } else {
-        prompt = new TextPromptClient(data);
-      }
-
-      this.cache.set(cacheKey, prompt, cacheTtlSeconds);
-
-      return prompt;
     } catch (error) {
+      const cacheKey = this.cache.createKey(params);
       this.logger.error(`Error fetching prompt '${cacheKey}':`, error);
 
       throw error;
