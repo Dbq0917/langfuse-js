@@ -17,6 +17,8 @@
     "test:watch": "vitest",
     "test:unit": "vitest run --project=unit",
     "test:unit:watch": "vitest --project=unit",
+    "test:coordination": "vitest run --project=unit tests/unit/coordination",
+    "eval:coordination-demo": "tsx scripts/eval-coordinator/demo-two-workers.ts",
     "test:integration": "pnpm run build && vitest run --project=integration",
     "test:integration:watch": "pnpm run build && vitest --project=integration",
     "test:e2e": "pnpm run build && vitest run --project=e2e",

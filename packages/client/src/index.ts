@@ -7,6 +7,7 @@ export * from "./experiment/ExperimentManager.js";
 export * from "./experiment/RunnerContext.js";
 export * from "./experiment/adapters.js";
 export * from "./experiment/types.js";
+export * from "./experiment/coordination/index.js";
 
 export {
   LangfuseMedia,

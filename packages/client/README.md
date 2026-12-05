@@ -56,6 +56,35 @@ const observations = await langfuse.api.observations.getMany({
 });
 ```
 
+## Coordinated multi-worker evaluations
+
+For a large nightly evaluation that is split across several worker processes,
+`@langfuse/client` exports a store-agnostic scheduling kernel under
+`experiment/coordination`. It gives each item to exactly one worker at a time
+with a fencing-token lease, leaves a completed marker per item so resumed runs
+skip finished data, requeues failed items, and lets a surviving worker take
+over a lease whose worker died or lost its connection.
+
+```typescript
+import { runCoordinatedEvaluation } from "@langfuse/client";
+
+// No shared store: the original single-process behavior (one worker, all items).
+const result = await runCoordinatedEvaluation({
+  items: datasetRows,
+  getItemId: (row) => row.id,
+  task: async ({ item, attempt, signal }) =>
+    evaluateRow(item, { attempt, signal }),
+});
+```
+
+For multiple processes sharing one round, pass a shared `RunStateStore` to
+`runEvaluationWorker` with the same `runId` on every worker. The repository
+ships a Node file-backed store and a ready worker CLI with a runnable
+two-worker scenario in `scripts/eval-coordinator/`; see
+`scripts/eval-coordinator/README.md` for the command-line workflow and the
+file layout. The existing `langfuse.experiment.run` API and its default
+single-process scheduling are unchanged.
+
 ## Packages
 
 | Package                                                                                             | NPM                                                                                                                       | Description                                                       | Environments |
