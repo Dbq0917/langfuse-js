@@ -21,6 +21,26 @@ LANGFUSE_SECRET_KEY="sk-lf-..."
 LANGFUSE_BASE_URL="https://cloud.langfuse.com" # 🇪🇺 EU region. 🇺🇸 US: https://us.cloud.langfuse.com
 ```
 
+## Durable score buffer (optional)
+
+By default, scores are queued in memory and sent in batches. For workloads
+where accepted scores must survive API failures or process restarts, enable the
+local buffer with a directory shared by all workers:
+
+```typescript
+const langfuse = new LangfuseClient({
+  scoreBuffer: {
+    directory: "/var/lib/my-service/langfuse-scores",
+  },
+});
+```
+
+The directory can also be set with `LANGFUSE_SCORE_BUFFER_PATH`. Only one
+process drains a buffer directory at a time; a process that takes over a stale
+lock resumes the remaining backlog. Scores keep their stable IDs across retries,
+so re-sending a score after a crash updates the existing score instead of
+creating a duplicate. Without this option, score batching behaves as before.
+
 ## Quickstart
 
 ```typescript

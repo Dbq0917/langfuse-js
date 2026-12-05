@@ -9,6 +9,7 @@ import { DatasetManager } from "./dataset/index.js";
 import { ExperimentManager } from "./experiment/ExperimentManager.js";
 import { MediaManager } from "./media/index.js";
 import { PromptManager } from "./prompt/index.js";
+import type { ScoreBufferConfig } from "./score/buffer.js";
 import { ScoreManager } from "./score/index.js";
 
 /**
@@ -52,6 +53,26 @@ export interface LangfuseClientParams {
    * @defaultValue 5
    */
   timeout?: number;
+
+  /**
+   * Optional local score buffer. When enabled, every accepted score is
+   * durably written before delivery and retried after API failures or process
+   * restarts. Defaults to disabled, preserving in-memory batching behavior.
+   *
+   * Pass a directory path or a `ScoreBufferOptions` object. The directory can
+   * also be configured via `LANGFUSE_SCORE_BUFFER_PATH`.
+   */
+  scoreBuffer?: ScoreBufferConfig;
+
+  /**
+   * Convenience alias for `scoreBuffer` when configuring a directory path.
+   */
+  scoreBufferPath?: string;
+
+  /**
+   * Convenience alias for `scoreBuffer` when configuring a directory path.
+   */
+  scoreBufferDirectory?: string;
 
   /**
    * Additional HTTP headers to include with API requests.
@@ -257,7 +278,14 @@ export class LangfuseClient {
 
     this.prompt = new PromptManager({ apiClient: this.api, timeoutSeconds });
     this.dataset = new DatasetManager({ langfuseClient: this });
-    this.score = new ScoreManager({ apiClient: this.api, timeoutSeconds });
+    this.score = new ScoreManager({
+      apiClient: this.api,
+      timeoutSeconds,
+      scoreBuffer:
+        params?.scoreBuffer ??
+        params?.scoreBufferPath ??
+        params?.scoreBufferDirectory,
+    });
     this.media = new MediaManager({ apiClient: this.api, timeoutSeconds });
     this.experiment = new ExperimentManager({ langfuseClient: this });
   }

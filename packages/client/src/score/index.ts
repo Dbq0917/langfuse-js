@@ -13,6 +13,14 @@ import {
 } from "@langfuse/core";
 import { Span, trace } from "@opentelemetry/api";
 
+import {
+  ScoreBuffer,
+  type ScoreBufferConfig,
+  type ScoreBufferOptions,
+} from "./buffer.js";
+
+export * from "./buffer.js";
+
 type ScoreInput = ScoreBody & {
   /**
    * ISO 8601 timestamp of the score. Defaults to the time the score is queued.
@@ -25,6 +33,60 @@ type ScoreInput = ScoreBody & {
 const MAX_QUEUE_SIZE = 100_000; // prevent memory leaks
 const MAX_BATCH_SIZE = 100;
 const MAX_BATCH_ATTEMPTS_ON_TIMEOUT = 2;
+
+function getPositiveEnvNumber(name: Parameters<typeof getEnv>[0]) {
+  const raw = getEnv(name);
+  if (!raw) {
+    return undefined;
+  }
+
+  const value = Number(raw);
+  return Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+function resolveScoreBufferOptions(
+  config: ScoreBufferConfig | undefined,
+): ScoreBufferOptions | undefined {
+  if (config === false) {
+    return undefined;
+  }
+
+  const envDirectory =
+    getEnv("LANGFUSE_SCORE_BUFFER_PATH") ??
+    getEnv("LANGFUSE_SCORE_BUFFER_DIR") ??
+    getEnv("LANGFUSE_SCORE_BUFFER_DIRECTORY");
+  const envLockTimeoutMs = getPositiveEnvNumber(
+    "LANGFUSE_SCORE_BUFFER_LOCK_TIMEOUT_MS",
+  );
+  const envRetryIntervalMs = getPositiveEnvNumber(
+    "LANGFUSE_SCORE_BUFFER_RETRY_INTERVAL_MS",
+  );
+
+  if (typeof config === "string") {
+    return {
+      directory: config,
+      lockTimeoutMs: envLockTimeoutMs,
+      retryIntervalMs: envRetryIntervalMs,
+    };
+  }
+
+  if (config === true || config === undefined) {
+    return envDirectory
+      ? {
+          directory: envDirectory,
+          lockTimeoutMs: envLockTimeoutMs,
+          retryIntervalMs: envRetryIntervalMs,
+        }
+      : undefined;
+  }
+
+  return {
+    directory: config.directory ?? config.path ?? config.dir ?? envDirectory,
+    lockTimeoutMs: config.lockTimeoutMs ?? envLockTimeoutMs,
+    retryIntervalMs: config.retryIntervalMs ?? envRetryIntervalMs,
+  };
+}
+
 function isPartialBatchResult(
   response: CreateScoresResponse | undefined,
 ): response is CreateScoreBatchResults {
@@ -70,9 +132,12 @@ export class ScoreManager {
   private scoreQueue: CreateScoreRequest[] = [];
   private flushPromise: Promise<void> | null = null;
   private flushTimer: any = null;
+  private scoreBuffer: ScoreBuffer | null;
+  private bufferMonitorTimer: any = null;
   private flushAtCount: number;
   private flushIntervalSeconds: number;
   private timeoutSeconds: number | undefined;
+  private shuttingDown = false;
 
   /**
    * Creates a new ScoreManager instance.
@@ -84,6 +149,9 @@ export class ScoreManager {
   constructor(params: {
     apiClient: LangfuseAPIClient;
     timeoutSeconds?: number;
+    scoreBuffer?: ScoreBufferConfig;
+    scoreBufferPath?: string;
+    scoreBufferDirectory?: string;
   }) {
     this.apiClient = params.apiClient;
     this.timeoutSeconds = params.timeoutSeconds;
@@ -95,6 +163,23 @@ export class ScoreManager {
     this.flushIntervalSeconds = envFlushIntervalSeconds
       ? Number(envFlushIntervalSeconds)
       : 1;
+
+    const scoreBufferOptions = resolveScoreBufferOptions(
+      params.scoreBuffer ??
+        params.scoreBufferPath ??
+        params.scoreBufferDirectory,
+    );
+    if (scoreBufferOptions) {
+      try {
+        this.scoreBuffer = new ScoreBuffer(scoreBufferOptions);
+        this.scheduleBufferMonitor(0);
+      } catch (err) {
+        this.scoreBuffer = null;
+        this.logger.error("Failed to initialize local score buffer:", err);
+      }
+    } else {
+      this.scoreBuffer = null;
+    }
   }
 
   get logger() {
@@ -160,6 +245,19 @@ export class ScoreManager {
         JSON.stringify(score, null, 2),
       );
     }
+
+    if (this.scoreBuffer) {
+      try {
+        this.scoreBuffer.enqueue(score);
+      } catch (err) {
+        this.logger.error(
+          "Failed to persist score in local buffer. Dropping score.",
+          err,
+        );
+        return;
+      }
+    }
+
     this.scoreQueue.push(score);
 
     if (this.scoreQueue.length >= this.flushAtCount) {
@@ -355,7 +453,7 @@ export class ScoreManager {
    * before its scores are dropped. A partially accepted batch (HTTP 207) is
    * not retried: the rejected scores failed validation and would fail again.
    */
-  private async sendBatch(batch: CreateScoreRequest[]): Promise<void> {
+  private async sendBatch(batch: CreateScoreRequest[]): Promise<boolean> {
     for (let attempt = 1; ; attempt++) {
       try {
         const res = await this.apiClient.scores.create(batch, {
@@ -366,9 +464,10 @@ export class ScoreManager {
             `Langfuse rejected ${res.rejected} of ${batch.length} scores in batch:`,
             res.errors,
           );
+          return res.rejected === 0;
         }
 
-        return;
+        return true;
       } catch (err) {
         if (
           err instanceof LangfuseAPITimeoutError &&
@@ -380,7 +479,7 @@ export class ScoreManager {
 
         this.logger.error("Failed to export score batch:", err);
 
-        return;
+        return false;
       }
     }
   }
@@ -392,12 +491,19 @@ export class ScoreManager {
         this.flushTimer = null;
       }
 
+      if (this.scoreBuffer) {
+        do {
+          await this.handleBufferedFlush();
+        } while (this.scoreQueue.length > 0);
+        return;
+      }
+
       const promises: Promise<void>[] = [];
 
       while (this.scoreQueue.length > 0) {
         const batch = this.scoreQueue.splice(0, MAX_BATCH_SIZE);
 
-        promises.push(this.sendBatch(batch));
+        promises.push(this.sendBatch(batch).then(() => undefined));
       }
 
       await Promise.all(promises);
@@ -406,6 +512,74 @@ export class ScoreManager {
     } finally {
       this.flushPromise = null;
     }
+  }
+
+  private async handleBufferedFlush(): Promise<void> {
+    const scoreBuffer = this.scoreBuffer;
+    if (!scoreBuffer) {
+      return;
+    }
+
+    // Local queue entries are already durable on disk. Clearing the in-memory
+    // queue lets newly created scores schedule their own normal flush cycle
+    // while this drain is in progress.
+    this.scoreQueue = [];
+
+    const lock = scoreBuffer.acquireLock();
+    if (!lock) {
+      return;
+    }
+
+    try {
+      scoreBuffer.cleanupCommitted();
+      const pendingScores = scoreBuffer.readPending();
+      if (pendingScores.length === 0) {
+        return;
+      }
+
+      const batches = [];
+      for (let i = 0; i < pendingScores.length; i += MAX_BATCH_SIZE) {
+        batches.push(pendingScores.slice(i, i + MAX_BATCH_SIZE));
+      }
+
+      await Promise.all(
+        batches.map(async (batch) => {
+          const accepted = await this.sendBatch(
+            batch.map((record) => record.score),
+          );
+          if (accepted) {
+            scoreBuffer.commitBatch(batch);
+          }
+        }),
+      );
+    } finally {
+      lock.release();
+    }
+  }
+
+  private scheduleBufferMonitor(delayMs?: number) {
+    if (!this.scoreBuffer || this.bufferMonitorTimer || this.shuttingDown) {
+      return;
+    }
+
+    this.bufferMonitorTimer = safeSetTimeout(() => {
+      this.bufferMonitorTimer = null;
+      if (this.shuttingDown) {
+        return;
+      }
+
+      const run = async () => {
+        // If this process has newly queued scores, its normal flush timer owns
+        // the batching window. The monitor only picks up abandoned backlog.
+        if (this.scoreQueue.length === 0 && this.scoreBuffer?.hasPending()) {
+          await this.flush();
+        }
+      };
+
+      void run().finally(() => {
+        this.scheduleBufferMonitor();
+      });
+    }, delayMs ?? this.scoreBuffer.retryIntervalMs);
   }
 
   /**
@@ -441,6 +615,11 @@ export class ScoreManager {
    * ```
    */
   public async shutdown() {
+    this.shuttingDown = true;
+    if (this.bufferMonitorTimer) {
+      clearTimeout(this.bufferMonitorTimer);
+      this.bufferMonitorTimer = null;
+    }
     await this.flush();
   }
 }
